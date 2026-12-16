@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "rqshare"
-version = "0.1.0-beta.2"
+version = "0.1.2"
 dependencies = [
  "rqshare-core",
  "serde",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "rqshare-cli"
-version = "0.1.0-beta.2"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3356,7 +3356,7 @@ dependencies = [
 
 [[package]]
 name = "rqshare-core"
-version = "0.1.0-beta.2"
+version = "0.1.2"
 dependencies = [
  "aes",
  "base64 0.22.1",
