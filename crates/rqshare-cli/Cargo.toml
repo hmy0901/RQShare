@@ -1,0 +1,15 @@
+[package]
+name = "rqshare-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI testing & diagnostics tool for RQShare"
+
+[dependencies]
+rqshare-core = { path = "../rqshare-core" }
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

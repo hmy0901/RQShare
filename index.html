@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RQShare</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M4 9H19M19 9L14 4M19 9L14 14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M20 15H5M5 15L10 10M5 15L10 20" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">RQShare</div>
+            <div id="device-subtitle" class="brand-sub">初始化中…</div>
+          </div>
+        </div>
+
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="send" role="tab">傳送</button>
+          <button class="tab" data-tab="transfers" role="tab">
+            接收與傳輸
+            <span id="transfer-badge" class="badge hidden">0</span>
+          </button>
+          <button class="tab" data-tab="settings" role="tab">設定</button>
+        </nav>
+
+        <div class="topbar-actions">
+          <button id="visibility-pill" class="pill pill-active" title="切換裝置可見性">
+            <span class="dot"></span>
+            <span id="visibility-label">所有人可見</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- SEND VIEW -->
+        <section id="view-send" class="view active">
+          <div class="grid-two">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>附近裝置</h2>
+                  <p class="muted">即時掃描區域網路 Quick Share 裝置</p>
+                </div>
+                <button id="toggle-discovery-btn" class="btn btn-ghost btn-sm">探索中</button>
+              </div>
+              <div id="peer-list" class="peer-list">
+                <div class="empty-state">
+                  <div class="radar"></div>
+                  <p>正在搜尋同一區域網路中的手機與電腦…</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>傳送檔案或文字</h2>
+                  <p id="selected-peer-hint" class="muted">請先從左側選擇目標裝置</p>
+                </div>
+                <button id="clear-queue-btn" class="btn btn-ghost btn-sm hidden">清空</button>
+              </div>
+
+              <div id="dropzone" class="dropzone" tabindex="0">
+                <div class="dropzone-icon">
+                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+                    <path d="M12 16V4M12 4L7 9M12 4L17 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M4 17V18C4 19.1046 4.89543 20 6 20H18C19.1046 20 20 19.1046 20 18V17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                  </svg>
+                </div>
+                <div class="dropzone-title">拖放多個檔案至此，或點擊選擇檔案</div>
+                <div class="dropzone-sub">支援多檔批次傳輸 · 512 KiB 非同步管線跑滿區網頻寬</div>
+              </div>
+
+              <div id="queued-files" class="file-chips hidden"></div>
+
+              <div class="text-share-box">
+                <label class="field-label" for="text-share-input">或快速傳送純文字 / 網址</label>
+                <div class="inline-row">
+                  <input
+                    id="text-share-input"
+                    type="text"
+                    class="input"
+                    placeholder="貼上網址或純文字訊息…"
+                  />
+                  <button id="send-text-btn" class="btn btn-secondary" disabled>傳送文字</button>
+                </div>
+              </div>
+
+              <div class="panel-foot">
+                <button id="send-files-btn" class="btn btn-primary btn-full" disabled>
+                  開始傳送檔案
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TRANSFERS VIEW -->
+        <section id="view-transfers" class="view">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>傳輸佇列與紀錄</h2>
+                <p class="muted">即時顯示接收請求、4 位數驗證碼與 MB/s 速率</p>
+              </div>
+              <button id="open-downloads-btn" class="btn btn-secondary btn-sm">開啟下載資料夾</button>
+            </div>
+            <div id="incoming-requests-container" class="stack"></div>
+            <div id="transfers-list" class="stack">
+              <div class="empty-state">
+                <p>目前沒有進行中或已完成的傳輸</p>
+                <span class="muted">關閉視窗時 RQShare 會縮進系統匣背景常駐接收</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SETTINGS VIEW -->
+        <section id="view-settings" class="view">
+          <div class="panel settings-panel">
+            <div class="panel-head">
+              <div>
+                <h2>偏好設定</h2>
+                <p class="muted">變更將立即套用並同步廣播至區域網路</p>
+              </div>
+            </div>
+
+            <div class="settings-grid">
+              <div class="setting-row">
+                <div>
+                  <label class="field-label" for="cfg-device-name">本機顯示名稱</label>
+                  <p class="field-help">其他 Quick Share 裝置掃描時顯示的名稱</p>
+                </div>
+                <input id="cfg-device-name" type="text" class="input" maxlength="64" />
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <label class="field-label">預設儲存資料夾</label>
+                  <p class="field-help">接收到的檔案將自動儲存於此位置</p>
+                </div>
+                <div class="inline-row">
+                  <input id="cfg-download-dir" type="text" class="input" readonly />
+                  <button id="pick-dir-btn" class="btn btn-secondary">變更</button>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <label class="field-label">裝置可見性</label>
+                  <p class="field-help">隱藏模式將停止 mDNS 廣播，但仍可主動發送檔案</p>
+                </div>
+                <select id="cfg-visibility" class="input">
+                  <option value="everyone">所有人可見</option>
+                  <option value="hidden">隱藏模式</option>
+                </select>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <label class="field-label">自動接受已信任裝置</label>
+                  <p class="field-help">來自下方信任清單裝置的檔案無需手動確認即直接開始高速接收</p>
+                </div>
+                <label class="switch">
+                  <input id="cfg-auto-accept" type="checkbox" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <label class="field-label">啟動時自動開啟網路探索</label>
+                  <p class="field-help">開啟 RQShare 即自動啟動 mDNS 廣播與監聽</p>
+                </div>
+                <label class="switch">
+                  <input id="cfg-auto-discovery" type="checkbox" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row vertical">
+                <div>
+                  <label class="field-label">已信任裝置清單</label>
+                  <p class="field-help">接收請求時可勾選信任，或在此管理裝置名稱</p>
+                </div>
+                <div id="trusted-list" class="file-chips"></div>
+              </div>
+            </div>
+
+            <div class="panel-foot space-between">
+              <div id="engine-meta" class="muted mono-sm"></div>
+              <button id="save-settings-btn" class="btn btn-primary">儲存設定</button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- INCOMING REQUEST MODAL OVERLAY -->
+      <div id="incoming-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-header">
+            <span class="modal-eyebrow">收到 Quick Share 傳送請求</span>
+            <h3 id="modal-peer-name">未知裝置</h3>
+          </div>
+          <div class="pin-box">
+            <div class="pin-label">4 位數安全驗證碼</div>
+            <div id="modal-pin" class="pin-digits">0 0 0 0</div>
+          </div>
+          <div id="modal-items" class="modal-items"></div>
+          <div id="modal-total" class="modal-total"></div>
+          <label class="trust-check">
+            <input id="modal-trust-checkbox" type="checkbox" />
+            <span>將此裝置加入信任清單（下次可自動接受）</span>
+          </label>
+          <div class="modal-actions">
+            <button id="modal-reject-btn" class="btn btn-danger">拒絕</button>
+            <button id="modal-accept-btn" class="btn btn-primary">接受傳輸</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="toast" class="toast hidden"></div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

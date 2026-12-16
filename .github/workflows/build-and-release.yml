@@ -1,0 +1,145 @@
+name: Build and Release RQShare
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Test Core & Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Cargo tests & workspace check
+        run: |
+          cargo test --workspace
+          cargo check --workspace
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-latest
+            rust_targets: x86_64-pc-windows-msvc
+            tauri_target: x86_64-pc-windows-msvc
+          - platform: macos-universal
+            os: macos-latest
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            tauri_target: universal-apple-darwin
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri desktop bundles
+        run: npx tauri build --target ${{ matrix.tauri_target }}
+
+      - name: Stage Windows artifacts (.msi, .exe installer, portable .exe)
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" release-artifacts/ -ErrorAction SilentlyContinue
+          Copy-Item "target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" release-artifacts/ -ErrorAction SilentlyContinue
+          Copy-Item "target/x86_64-pc-windows-msvc/release/rqshare.exe" "release-artifacts/RQShare-windows-x64-portable.exe"
+          Get-ChildItem release-artifacts
+
+      - name: Stage macOS artifacts (Universal .dmg & .app archive)
+        if: matrix.platform == 'macos-universal'
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg release-artifacts/ || true
+          APP_PATH=$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -n "$APP_PATH" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "release-artifacts/RQShare-macos-universal.app.zip"
+          fi
+          ls -lh release-artifacts
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rqshare-${{ matrix.platform }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

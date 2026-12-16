@@ -1,0 +1,32 @@
+syntax = "proto2";
+
+package securegcm;
+
+message DeviceToDeviceMessage {
+  optional bytes message = 1;
+  optional int32 sequence_number = 2;
+}
+
+enum Type {
+  ENROLLMENT = 0;
+  TICKLE = 1;
+  TX_REQUEST = 2;
+  TX_REPLY = 3;
+  TX_SYNC_REQUEST = 4;
+  TX_SYNC_RESPONSE = 5;
+  TX_PING = 6;
+  DEVICE_INFO_UPDATE = 7;
+  TX_CANCEL_REQUEST = 8;
+  PROXIMITYAUTH_PAIRING = 9;
+  GCMV1_IDENTITY_ASSERTION = 10;
+  DEVICE_TO_DEVICE_RESPONDER_HELLO_PAYLOAD = 11;
+  DEVICE_TO_DEVICE_MESSAGE = 12;
+  DEVICE_PROXIMITY_CALLBACK = 13;
+  UNLOCK_KEY_SIGNED_CHALLENGE = 14;
+  LOGIN_NOTIFICATION = 101;
+}
+
+message GcmMetadata {
+  required Type type = 1;
+  optional int32 version = 2 [default = 0];
+}

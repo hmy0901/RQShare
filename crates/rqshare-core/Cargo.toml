@@ -1,0 +1,37 @@
+[package]
+name = "rqshare-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "High-throughput Quick Share / Nearby Share protocol and streaming engine"
+
+[dependencies]
+tokio.workspace = true
+prost.workspace = true
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+mdns-sd.workspace = true
+socket2.workspace = true
+p256.workspace = true
+aes.workspace = true
+cbc.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+rand.workspace = true
+base64.workspace = true
+hostname.workspace = true
+mime_guess.workspace = true
+dirs.workspace = true
+uuid.workspace = true
+if-addrs.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true
+
+[dev-dependencies]
+tempfile = "3.15"

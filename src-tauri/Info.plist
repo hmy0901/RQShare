@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>RQShare needs local network access to discover nearby Quick Share devices and transfer files over Wi-Fi or Ethernet.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_FC9F5ED42C8A._tcp</string>
+  </array>
+</dict>
+</plist>
