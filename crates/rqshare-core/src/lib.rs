@@ -178,6 +178,125 @@ mod tests {
         assert!(server_session.channel.decrypt(&ct1).is_err());
     }
 
+    fn hex_to_32(hex: &str) -> [u8; 32] {
+        assert_eq!(hex.len(), 64);
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn test_ukey2_hkdf_golden_vectors_and_pin() {
+        use crate::crypto::{derive_key_schedule_from_dhs, D2D_SALT, SECURE_MESSAGE_SALT};
+        use sha2::{Digest, Sha256};
+
+        // Verify SHA-256 salt constants match Google's D2D / SecureMessage spec
+        assert_eq!(D2D_SALT.as_slice(), Sha256::digest(b"D2D").as_slice());
+        assert_eq!(
+            SECURE_MESSAGE_SALT.as_slice(),
+            Sha256::digest(b"SecureMessage").as_slice()
+        );
+
+        let dhs = hex_to_32("190d38a24b304df7caeb30e944eb4769c67613531056e98120caa36ec2d0a360");
+        let m1 = b"mock-ukey2-client-init-raw-frame";
+        let m2 = b"mock-ukey2-server-init-raw-frame";
+
+        let schedule = derive_key_schedule_from_dhs(&dhs, m1, m2).expect("derive schedule");
+
+        assert_eq!(
+            schedule.auth_string,
+            hex_to_32("45119038363d21051715561e3ce8b269becde3dfefcb8c58ce269c6e9235d42d")
+        );
+        assert_eq!(
+            schedule.next_secret,
+            hex_to_32("18cafc721787bf0be268fe46e75b7750a8caf82fabb7236c64c066aa59c846ba")
+        );
+        assert_eq!(
+            schedule.d2d_client_key,
+            hex_to_32("82ad706f36b1a957668334d2af5bc4499831bf9e5f1249d622c59f5b6762af28")
+        );
+        assert_eq!(
+            schedule.d2d_server_key,
+            hex_to_32("d15b36a6f2a71607e239683c77e496cde086360b46df482b50f14972010dd732")
+        );
+        assert_eq!(
+            schedule.client_enc_key,
+            hex_to_32("6c004077b599fccc5cee0b4b348491fb0707b5d0d6016b4b03183c890dc4bf4f")
+        );
+        assert_eq!(
+            schedule.client_sig_key,
+            hex_to_32("c0b6c7cc43c0f99668644e17fae65a324bd3c8ebebf4866c09001e7dcf82cd0c")
+        );
+        assert_eq!(
+            schedule.server_enc_key,
+            hex_to_32("7af030d1ff5a68bddb4a63117074d47746dfd9c4970ed38654531ecab60759f2")
+        );
+        assert_eq!(
+            schedule.server_sig_key,
+            hex_to_32("ed6fda8c24336cb1818538b8994920fc67f7b4e712fdfcffaaa7d3c797406e66")
+        );
+
+        // Verify all 4 keys are distinct from each other and from the D2D master keys
+        assert_ne!(schedule.client_sig_key, schedule.d2d_client_key);
+        assert_ne!(schedule.server_sig_key, schedule.d2d_server_key);
+        assert_ne!(schedule.client_enc_key, schedule.client_sig_key);
+        assert_ne!(schedule.server_enc_key, schedule.server_sig_key);
+
+        // Verify 4-digit PIN over full 32-byte auth_string
+        assert_eq!(derive_pin_code(&schedule.auth_string), "7211");
+    }
+
+    #[test]
+    fn test_standard_secure_message_wire_format_and_hmac() {
+        use crate::crypto::{derive_key_schedule_from_dhs, HandshakeRole, SecureChannel};
+        use crate::proto::securegcm::{self, GcmMetadata};
+        use crate::proto::securemessage::{EncScheme, HeaderAndBody, SecureMessage, SigScheme};
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let dhs = hex_to_32("190d38a24b304df7caeb30e944eb4769c67613531056e98120caa36ec2d0a360");
+        let schedule = derive_key_schedule_from_dhs(
+            &dhs,
+            b"mock-ukey2-client-init-raw-frame",
+            b"mock-ukey2-server-init-raw-frame",
+        )
+        .unwrap();
+
+        // Android sender = Client (Initiator), Desktop receiver = Server (Responder)
+        let mut client_ch = SecureChannel::from_schedule(&schedule, HandshakeRole::Client);
+        let mut server_ch = SecureChannel::from_schedule(&schedule, HandshakeRole::Server);
+
+        let payload = b"PairedKeyEncryption payload from Android";
+        let wire_frame = client_ch.encrypt(payload).expect("client encrypt");
+
+        // Inspect outer SecureMessage wire structure directly
+        let sm = SecureMessage::decode(wire_frame.as_slice()).expect("decode SecureMessage");
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&schedule.client_sig_key).unwrap();
+        mac.update(&sm.header_and_body);
+        assert_eq!(
+            sm.signature.as_slice(),
+            mac.finalize().into_bytes().as_slice(),
+            "HMAC-SHA256 must be computed directly over header_and_body using client SIG:1 key"
+        );
+
+        let hab = HeaderAndBody::decode(sm.header_and_body.as_slice()).expect("decode HeaderAndBody");
+        assert_eq!(hab.header.signature_scheme, SigScheme::HmacSha256 as i32);
+        assert_eq!(hab.header.encryption_scheme, EncScheme::Aes256Cbc as i32);
+        assert_eq!(hab.header.iv.as_deref().map(|v| v.len()), Some(16));
+
+        let meta_bytes = hab.header.public_metadata.expect("public_metadata present");
+        let meta = GcmMetadata::decode(meta_bytes.as_slice()).expect("decode GcmMetadata");
+        assert_eq!(meta.r#type, securegcm::Type::DeviceToDeviceMessage as i32);
+        assert_eq!(meta.r#type, 13);
+        assert_eq!(meta.version, Some(1));
+
+        // Responder (Server) verifies & decrypts using client_sig_key + client_enc_key
+        let decrypted = server_ch.decrypt(&wire_frame).expect("server decrypt");
+        assert_eq!(decrypted, payload);
+    }
+
     #[test]
     fn test_sanitize_filename_prevents_traversal() {
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");

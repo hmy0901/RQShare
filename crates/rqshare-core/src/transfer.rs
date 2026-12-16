@@ -558,20 +558,25 @@ pub async fn handle_incoming_connection(
     }
 
     // 4. Encrypted PairedKeyEncryption + PairedKeyResult exchange
-    let _peer_pke = recv_sharing_frame(&mut framed, &mut channel).await?;
+    // Send our PairedKeyEncryption immediately (matching Android/NearDrop) so neither side deadlocks.
+    let mut signed_data = vec![0u8; 72];
+    let mut secret_id_hash = vec![0u8; 6];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut signed_data);
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut secret_id_hash);
+
     let our_pke = make_sharing_frame(SharingV1Frame {
         r#type: Some(sharing_v1::FrameType::PairedKeyEncryption as i32),
         paired_key_encryption: Some(PairedKeyEncryptionFrame {
-            signed_data: Some(vec![0u8; 72]),
-            secret_id_hash: Some(vec![0u8; 6]),
+            signed_data: Some(signed_data),
+            secret_id_hash: Some(secret_id_hash),
             optional_signed_data: None,
             qr_code_handshake_data: None,
         }),
         ..Default::default()
     });
     send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), our_pke).await?;
+    let _peer_pke = recv_sharing_frame(&mut framed, &mut channel).await?;
 
-    let _peer_pkr = recv_sharing_frame(&mut framed, &mut channel).await?;
     let our_pkr = make_sharing_frame(SharingV1Frame {
         r#type: Some(sharing_v1::FrameType::PairedKeyResult as i32),
         paired_key_result: Some(PairedKeyResultFrame {
@@ -581,6 +586,7 @@ pub async fn handle_incoming_connection(
         ..Default::default()
     });
     send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), our_pkr).await?;
+    let _peer_pkr = recv_sharing_frame(&mut framed, &mut channel).await?;
 
     // 5. Receive IntroductionFrame
     let intro_v1 = recv_sharing_frame(&mut framed, &mut channel).await?;
@@ -651,17 +657,52 @@ pub async fn handle_incoming_connection(
     };
     progress_sink(progress.clone());
 
-    // 6. Consent decision (while still servicing KeepAlive pings if needed)
+    // 6. Consent decision while actively servicing KeepAlive pings from Android
     let accepted = if auto_accepted {
         let (tx, _rx) = oneshot::channel();
         (consent_broker.on_request)(request, tx);
         true
     } else {
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         (consent_broker.on_request)(request, tx);
-        tokio::select! {
-            res = rx => res.unwrap_or(false),
-            _ = tokio::time::sleep(Duration::from_secs(120)) => false,
+        let deadline = tokio::time::sleep(Duration::from_secs(120));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                res = &mut rx => break res.unwrap_or(false),
+                _ = &mut deadline => break false,
+                frame_res = framed.read_frame() => {
+                    match frame_res {
+                        Ok(encrypted) => {
+                            let raw = channel.decrypt(&encrypted)?;
+                            let offline = OfflineFrame::decode(raw.as_slice())?;
+                            if let Some(v1) = offline.v1.as_ref() {
+                                match v1.r#type {
+                                    Some(t) if t == v1_frame::FrameType::KeepAlive as i32 => {
+                                        let is_ack = v1.keep_alive.as_ref().and_then(|k| k.ack).unwrap_or(false);
+                                        if !is_ack {
+                                            let seq = v1.keep_alive.as_ref().and_then(|k| k.seq_num);
+                                            let ack = make_keep_alive_ack(seq);
+                                            send_encrypted_offline(&mut framed, &mut channel, &ack).await?;
+                                        }
+                                    }
+                                    Some(t) if t == v1_frame::FrameType::Disconnection as i32 => {
+                                        progress.state = TransferState::Canceled;
+                                        progress_sink(progress.clone());
+                                        return Err(RqShareError::Canceled);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            progress.state = TransferState::Canceled;
+                            progress_sink(progress.clone());
+                            return Err(e);
+                        }
+                    }
+                }
+            }
         }
     };
 
@@ -1031,11 +1072,16 @@ pub async fn send_items_to_addr(
     }
 
     // 5. Encrypted PairedKeyEncryption + PairedKeyResult exchange
+    let mut signed_data = vec![0u8; 72];
+    let mut secret_id_hash = vec![0u8; 6];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut signed_data);
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut secret_id_hash);
+
     let our_pke = make_sharing_frame(SharingV1Frame {
         r#type: Some(sharing_v1::FrameType::PairedKeyEncryption as i32),
         paired_key_encryption: Some(PairedKeyEncryptionFrame {
-            signed_data: Some(vec![0u8; 72]),
-            secret_id_hash: Some(vec![0u8; 6]),
+            signed_data: Some(signed_data),
+            secret_id_hash: Some(secret_id_hash),
             optional_signed_data: None,
             qr_code_handshake_data: None,
         }),

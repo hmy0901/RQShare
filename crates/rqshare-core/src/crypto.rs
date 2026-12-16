@@ -1,5 +1,19 @@
 //! UKEY2 authenticated key exchange state machine, 4-digit PIN derivation,
 //! and AES-256-CBC / HMAC-SHA256 `SecureMessage` encrypted channel.
+//!
+//! Strictly implements Google's official UKEY2 + D2DConnectionContextV1 + SecureMessage
+//! wire specification for full interoperability with Android Quick Share / Nearby Share:
+//!
+//! 1. `DHS = SHA-256(ECDH_P256(priv, peer_pub))`
+//! 2. `auth_string = HKDF-SHA256(salt = b"UKEY2 v1 auth", ikm = DHS, info = M1 || M2, len = 32)`
+//! 3. `next_secret = HKDF-SHA256(salt = b"UKEY2 v1 next", ikm = DHS, info = M1 || M2, len = 32)`
+//! 4. `d2d_client_key = HKDF-SHA256(salt = SHA-256("D2D"), ikm = next_secret, info = b"client", len = 32)`
+//!    `d2d_server_key = HKDF-SHA256(salt = SHA-256("D2D"), ikm = next_secret, info = b"server", len = 32)`
+//! 5. Four independent SecureMessage keys (with `sm_salt = SHA-256("SecureMessage")`):
+//!    - `client_enc_key = HKDF-SHA256(salt = sm_salt, ikm = d2d_client_key, info = b"ENC:2", len = 32)`
+//!    - `client_sig_key = HKDF-SHA256(salt = sm_salt, ikm = d2d_client_key, info = b"SIG:1", len = 32)`
+//!    - `server_enc_key = HKDF-SHA256(salt = sm_salt, ikm = d2d_server_key, info = b"ENC:2", len = 32)`
+//!    - `server_sig_key = HKDF-SHA256(salt = sm_salt, ikm = d2d_server_key, info = b"SIG:1", len = 32)`
 
 use crate::error::{Result, RqShareError};
 use crate::proto::securegcm::{
@@ -32,19 +46,40 @@ pub const UKEY2_VERSION: i32 = 1;
 pub const NEXT_PROTOCOL_AES_256_CBC_HMAC_SHA256: &str = "AES_256_CBC-HMAC_SHA256";
 
 /// Standard D2DConnectionContextV1 HKDF salt (`SHA-256("D2D")`).
-const D2D_SALT: [u8; 32] = [
+pub const D2D_SALT: [u8; 32] = [
     0x82, 0xAA, 0x55, 0xA0, 0xD3, 0x97, 0xF8, 0x83, 0x46, 0xCA, 0x1C, 0xEE, 0x8D, 0x39, 0x09, 0xB9,
     0x5F, 0x13, 0xFA, 0x7D, 0xEB, 0x1D, 0x4A, 0xB3, 0x83, 0x76, 0xB8, 0x25, 0x6D, 0xA8, 0x55, 0x10,
 ];
 
-/// Role in the UKEY2 handshake (determines directional encryption keys).
+/// Standard SecureMessage HKDF salt (`SHA-256("SecureMessage")`).
+pub const SECURE_MESSAGE_SALT: [u8; 32] = [
+    0xBF, 0x9D, 0x2A, 0x53, 0xC6, 0x36, 0x16, 0xD7, 0x5D, 0xB0, 0xA7, 0x16, 0x5B, 0x91, 0xC1, 0xEF,
+    0x73, 0xE5, 0x37, 0xF2, 0x42, 0x74, 0x05, 0xFA, 0x23, 0x61, 0x0A, 0x4B, 0xE6, 0x57, 0x64, 0x2E,
+];
+
+/// Role in the UKEY2 handshake (determines directional encryption/HMAC keys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeRole {
+    /// Initiator / Sender (connects over TCP, sends `Ukey2ClientInit`).
     Client,
+    /// Responder / Receiver (accepts TCP connection, sends `Ukey2ServerInit`).
     Server,
 }
 
-/// Completed UKEY2 handshake session containing derived verification PIN and encrypted channel keys.
+/// Complete set of 4 directional keys + auth string derived from a UKEY2 handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedKeySchedule {
+    pub auth_string: [u8; 32],
+    pub next_secret: [u8; 32],
+    pub d2d_client_key: [u8; 32],
+    pub d2d_server_key: [u8; 32],
+    pub client_enc_key: [u8; 32],
+    pub client_sig_key: [u8; 32],
+    pub server_enc_key: [u8; 32],
+    pub server_sig_key: [u8; 32],
+}
+
+/// Completed UKEY2 handshake session containing derived verification PIN and encrypted channel.
 pub struct Ukey2Session {
     pub auth_string: [u8; 32],
     pub pin_code: String,
@@ -52,22 +87,67 @@ pub struct Ukey2Session {
 }
 
 /// Derive Google Nearby Share / Quick Share's exact 4-digit verification PIN
-/// from the 32-byte UKEY2 `auth_string` (using the first 5 bytes as the Nearby auth token).
+/// from the 32-byte UKEY2 `auth_string` (signed-byte polynomial hash modulo 9973).
 pub fn derive_pin_code(auth_string: &[u8]) -> String {
     const HASH_MODULO: i32 = 9973;
     const HASH_BASE_MULTIPLIER: i32 = 31;
 
-    let token = &auth_string[..auth_string.len().min(5)];
     let mut hash: i32 = 0;
     let mut multiplier: i32 = 1;
 
-    for &byte in token {
+    for &byte in auth_string {
         let signed = byte as i8 as i32;
         hash = (hash + signed * multiplier) % HASH_MODULO;
         multiplier = (multiplier * HASH_BASE_MULTIPLIER) % HASH_MODULO;
     }
 
     format!("{:04}", hash.abs())
+}
+
+/// Perform RFC 5869 HKDF-SHA256 returning a 32-byte derived key.
+fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
+    let mut okm = [0u8; 32];
+    hk.expand(info, &mut okm)
+        .map_err(|_| RqShareError::Crypto("HKDF-SHA256 expand failed".into()))?;
+    Ok(okm)
+}
+
+/// Derive the full UKEY2 + D2D + SecureMessage 4-key schedule from `DHS = SHA-256(shared_secret)`
+/// and the raw serialized `Ukey2Message` frames `client_init_raw` (`M_1`) and `server_init_raw` (`M_2`).
+pub fn derive_key_schedule_from_dhs(
+    dhs: &[u8; 32],
+    client_init_raw: &[u8],
+    server_init_raw: &[u8],
+) -> Result<DerivedKeySchedule> {
+    let mut transcript = Vec::with_capacity(client_init_raw.len() + server_init_raw.len());
+    transcript.extend_from_slice(client_init_raw);
+    transcript.extend_from_slice(server_init_raw);
+
+    // UKEY2 v1 spec: raw UTF-8 strings "UKEY2 v1 auth" and "UKEY2 v1 next" are used directly as HKDF salts.
+    let auth_string = hkdf_sha256_32(b"UKEY2 v1 auth", dhs, &transcript)?;
+    let next_secret = hkdf_sha256_32(b"UKEY2 v1 next", dhs, &transcript)?;
+
+    // D2DConnectionContextV1: derive directional master keys with salt = SHA-256("D2D").
+    let d2d_client_key = hkdf_sha256_32(&D2D_SALT, &next_secret, b"client")?;
+    let d2d_server_key = hkdf_sha256_32(&D2D_SALT, &next_secret, b"server")?;
+
+    // SecureMessage: derive 4 independent keys (Client/Server x ENC:2/SIG:1) with salt = SHA-256("SecureMessage").
+    let client_enc_key = hkdf_sha256_32(&SECURE_MESSAGE_SALT, &d2d_client_key, b"ENC:2")?;
+    let client_sig_key = hkdf_sha256_32(&SECURE_MESSAGE_SALT, &d2d_client_key, b"SIG:1")?;
+    let server_enc_key = hkdf_sha256_32(&SECURE_MESSAGE_SALT, &d2d_server_key, b"ENC:2")?;
+    let server_sig_key = hkdf_sha256_32(&SECURE_MESSAGE_SALT, &d2d_server_key, b"SIG:1")?;
+
+    Ok(DerivedKeySchedule {
+        auth_string,
+        next_secret,
+        d2d_client_key,
+        d2d_server_key,
+        client_enc_key,
+        client_sig_key,
+        server_enc_key,
+        server_sig_key,
+    })
 }
 
 /// Encode a 32-byte big-endian unsigned integer into Java `BigInteger.toByteArray()`
@@ -146,48 +226,16 @@ fn derive_session(
     server_init_raw: &[u8],
 ) -> Result<Ukey2Session> {
     let shared = secret.diffie_hellman(peer_public_key);
-    let dhs = Sha256::digest(shared.raw_secret_bytes());
+    let dhs_digest = Sha256::digest(shared.raw_secret_bytes());
+    let mut dhs = [0u8; 32];
+    dhs.copy_from_slice(&dhs_digest);
 
-    let mut info = Vec::with_capacity(client_init_raw.len() + server_init_raw.len());
-    info.extend_from_slice(client_init_raw);
-    info.extend_from_slice(server_init_raw);
-
-    // 1. Auth string (32 bytes) -> 4-digit PIN
-    let auth_salt = Sha256::digest(b"UKEY2 v1 auth");
-    let hk_auth = Hkdf::<Sha256>::new(Some(&auth_salt), &dhs);
-    let mut auth_string = [0u8; 32];
-    hk_auth
-        .expand(&info, &mut auth_string)
-        .map_err(|_| RqShareError::Crypto("HKDF auth_string expand failed".into()))?;
-    let pin_code = derive_pin_code(&auth_string);
-
-    // 2. Next protocol secret (32 bytes) -> directional D2D keys
-    let next_salt = Sha256::digest(b"UKEY2 v1 next");
-    let hk_next = Hkdf::<Sha256>::new(Some(&next_salt), &dhs);
-    let mut next_secret = [0u8; 32];
-    hk_next
-        .expand(&info, &mut next_secret)
-        .map_err(|_| RqShareError::Crypto("HKDF next_secret expand failed".into()))?;
-
-    let hk_d2d = Hkdf::<Sha256>::new(Some(&D2D_SALT), &next_secret);
-    let mut client_key = [0u8; 32];
-    let mut server_key = [0u8; 32];
-    hk_d2d
-        .expand(b"client", &mut client_key)
-        .map_err(|_| RqShareError::Crypto("HKDF client key expand failed".into()))?;
-    hk_d2d
-        .expand(b"server", &mut server_key)
-        .map_err(|_| RqShareError::Crypto("HKDF server key expand failed".into()))?;
-
-    let (encode_master, decode_master) = match role {
-        HandshakeRole::Client => (client_key, server_key),
-        HandshakeRole::Server => (server_key, client_key),
-    };
-
-    let channel = SecureChannel::new(encode_master, decode_master)?;
+    let schedule = derive_key_schedule_from_dhs(&dhs, client_init_raw, server_init_raw)?;
+    let pin_code = derive_pin_code(&schedule.auth_string);
+    let channel = SecureChannel::from_schedule(&schedule, role);
 
     Ok(Ukey2Session {
-        auth_string,
+        auth_string: schedule.auth_string,
         pin_code,
         channel,
     })
@@ -427,20 +475,23 @@ pub struct SecureChannelHalf {
 }
 
 impl SecureChannelHalf {
-    fn from_master(master_key: [u8; 32]) -> Result<Self> {
-        let sm_salt = Sha256::digest(b"SecureMessage");
-        let hk = Hkdf::<Sha256>::new(Some(&sm_salt), &master_key);
-        let mut enc_key = [0u8; 32];
-        hk.expand(b"ENC:2", &mut enc_key)
-            .map_err(|_| RqShareError::Crypto("HKDF AES-256 key derivation failed".into()))?;
-        Ok(Self {
+    /// Construct directly from already-derived 32-byte AES-256 encryption key and HMAC-SHA256 key.
+    pub fn from_keys(enc_key: [u8; 32], sig_key: [u8; 32]) -> Self {
+        Self {
             enc_key,
-            sig_key: master_key,
+            sig_key,
             seq_num: 0,
-        })
+        }
     }
 
-    /// Encrypt and MAC a payload into a serialized `SecureMessage` frame.
+    /// Derive both AES-256 (`ENC:2`) and HMAC-SHA256 (`SIG:1`) keys from a D2D directional master key.
+    pub fn from_d2d_master(d2d_master_key: [u8; 32]) -> Result<Self> {
+        let enc_key = hkdf_sha256_32(&SECURE_MESSAGE_SALT, &d2d_master_key, b"ENC:2")?;
+        let sig_key = hkdf_sha256_32(&SECURE_MESSAGE_SALT, &d2d_master_key, b"SIG:1")?;
+        Ok(Self::from_keys(enc_key, sig_key))
+    }
+
+    /// Encrypt and MAC a payload into a serialized standard Google `SecureMessage` frame.
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         self.seq_num += 1;
 
@@ -489,7 +540,7 @@ impl SecureChannelHalf {
         Ok(sm.encode_to_vec())
     }
 
-    /// Verify HMAC-SHA256, decrypt AES-256-CBC, and verify monotonic sequence number.
+    /// Verify HMAC-SHA256 over raw `header_and_body`, decrypt AES-256-CBC, and verify monotonic sequence number.
     pub fn decrypt(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
         let sm = SecureMessage::decode(frame)?;
 
@@ -547,10 +598,39 @@ pub struct SecureChannel {
 }
 
 impl SecureChannel {
-    pub fn new(encode_master: [u8; 32], decode_master: [u8; 32]) -> Result<Self> {
+    /// Construct from a derived 4-key schedule according to the local handshake role.
+    ///
+    /// - `Client` (Sender): encodes with Client keys, decodes with Server keys.
+    /// - `Server` (Receiver): encodes with Server keys, decodes with Client keys.
+    pub fn from_schedule(schedule: &DerivedKeySchedule, role: HandshakeRole) -> Self {
+        match role {
+            HandshakeRole::Client => Self {
+                encoder: SecureChannelHalf::from_keys(
+                    schedule.client_enc_key,
+                    schedule.client_sig_key,
+                ),
+                decoder: SecureChannelHalf::from_keys(
+                    schedule.server_enc_key,
+                    schedule.server_sig_key,
+                ),
+            },
+            HandshakeRole::Server => Self {
+                encoder: SecureChannelHalf::from_keys(
+                    schedule.server_enc_key,
+                    schedule.server_sig_key,
+                ),
+                decoder: SecureChannelHalf::from_keys(
+                    schedule.client_enc_key,
+                    schedule.client_sig_key,
+                ),
+            },
+        }
+    }
+
+    pub fn new(encode_d2d_master: [u8; 32], decode_d2d_master: [u8; 32]) -> Result<Self> {
         Ok(Self {
-            encoder: SecureChannelHalf::from_master(encode_master)?,
-            decoder: SecureChannelHalf::from_master(decode_master)?,
+            encoder: SecureChannelHalf::from_d2d_master(encode_d2d_master)?,
+            decoder: SecureChannelHalf::from_d2d_master(decode_d2d_master)?,
         })
     }
 

@@ -30,11 +30,11 @@ message TextMetadata {
     PHONE_NUMBER = 4;
   }
 
-  optional string text_title = 1;
-  optional Type type = 2;
-  optional int64 payload_id = 3;
-  optional int64 size = 4;
-  optional int64 id = 5;
+  optional string text_title = 2;
+  optional Type type = 3;
+  optional int64 payload_id = 4;
+  optional int64 size = 5;
+  optional int64 id = 6;
 }
 
 message WifiCredentialsMetadata {
@@ -46,10 +46,10 @@ message WifiCredentialsMetadata {
     SAE = 4;
   }
 
-  optional string ssid = 1;
-  optional SecurityType security_type = 2;
-  optional int64 payload_id = 3;
-  optional int64 id = 4;
+  optional string ssid = 2;
+  optional SecurityType security_type = 3;
+  optional int64 payload_id = 4;
+  optional int64 id = 5;
 }
 
 message IntroductionFrame {
@@ -57,7 +57,7 @@ message IntroductionFrame {
   repeated TextMetadata text_metadata = 2;
   optional string required_package = 3;
   repeated WifiCredentialsMetadata wifi_credentials_metadata = 4;
-  optional bool start_transfer = 7;
+  optional bool start_transfer = 6;
 }
 
 message ConnectionResponseFrame {
