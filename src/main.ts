@@ -105,6 +105,7 @@ let queuedPaths: string[] = [];
 const pendingRequests = new Map<string, IncomingTransferRequest>();
 const transfers = new Map<string, TransferProgress>();
 let activeModalTransferId: string | null = null;
+let visibilityRequestSeq = 0;
 
 // DOM helpers
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -477,18 +478,41 @@ async function init() {
     btn.onclick = () => switchTab(btn.dataset.tab!);
   });
 
-  // Visibility quick toggle pill
+  // Visibility quick toggle pill (handles rapid repeated clicks safely in order)
   $<HTMLButtonElement>("visibility-pill").onclick = async () => {
     if (!engineStatus) return;
     const next: Visibility =
       engineStatus.config.visibility === "everyone" ? "hidden" : "everyone";
+    const reqSeq = ++visibilityRequestSeq;
+    // Optimistically reflect target state so rapid clicks alternate deterministically
+    engineStatus = {
+      ...engineStatus,
+      config: { ...engineStatus.config, visibility: next },
+    };
+    renderStatus();
+    renderSettingsForm();
+
     try {
-      engineStatus = await invoke<EngineStatus>("set_visibility", { visibility: next });
-      renderStatus();
-      renderSettingsForm();
-      showToast(next === "everyone" ? "已設為所有人可見" : "已切換為隱藏模式");
+      const updated = await invoke<EngineStatus>("set_visibility", { visibility: next });
+      if (reqSeq === visibilityRequestSeq) {
+        engineStatus = updated;
+        renderStatus();
+        renderSettingsForm();
+        showToast(
+          updated.config.visibility === "everyone" ? "已設為所有人可見" : "已切換為隱藏模式"
+        );
+      }
     } catch (e) {
-      showToast(`切換可見性失敗: ${e}`);
+      if (reqSeq === visibilityRequestSeq) {
+        try {
+          engineStatus = await invoke<EngineStatus>("get_status");
+          renderStatus();
+          renderSettingsForm();
+        } catch {
+          // ignore secondary status fetch error
+        }
+        showToast(`切換可見性失敗: ${e}`);
+      }
     }
   };
 

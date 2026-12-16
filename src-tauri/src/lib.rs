@@ -7,8 +7,10 @@ use rqshare_core::{
     EngineStatus, PeerDevice, RqShareConfig, RqShareEngine, RqShareEvent, TransferProgress,
     Visibility,
 };
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -16,39 +18,111 @@ use tauri_plugin_notification::NotificationExt;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+static DIAGNOSTIC_LOG_FILE: OnceLock<Arc<Mutex<File>>> = OnceLock::new();
+const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct TeeLogMakeWriter;
+
+struct TeeLogWriter;
+
+impl Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(file_mutex) = DIAGNOSTIC_LOG_FILE.get() {
+            if let Ok(mut f) = file_mutex.lock() {
+                let _ = f.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(file_mutex) = DIAGNOSTIC_LOG_FILE.get() {
+            if let Ok(mut f) = file_mutex.lock() {
+                let _ = f.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeLogMakeWriter {
+    type Writer = TeeLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeLogWriter
+    }
+}
+
+fn attach_diagnostic_log_file(log_path: &Path) {
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let truncate = std::fs::metadata(log_path)
+        .map(|m| m.len() > MAX_LOG_FILE_BYTES)
+        .unwrap_or(false);
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+
+    if let Ok(file) = opts.open(log_path) {
+        let _ = DIAGNOSTIC_LOG_FILE.set(Arc::new(Mutex::new(file)));
+        info!(path = %log_path.display(), "Diagnostic log file attached");
+    }
+}
+
 struct AppState {
     engine: Arc<RqShareEngine>,
     config_path: PathBuf,
-    tray_vis_everyone: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
-    tray_vis_hidden: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    tray_vis_everyone: OnceLock<CheckMenuItem<tauri::Wry>>,
+    tray_vis_hidden: OnceLock<CheckMenuItem<tauri::Wry>>,
 }
 
 impl AppState {
-    fn persist_config(&self, cfg: &RqShareConfig) {
-        if let Some(parent) = self.config_path.parent() {
+    fn persist_config_blocking(config_path: PathBuf, cfg: RqShareConfig) {
+        if let Some(parent) = config_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match serde_json::to_string_pretty(cfg) {
+        match serde_json::to_string_pretty(&cfg) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(&self.config_path, json) {
-                    warn!("Failed to persist config to {:?}: {e}", self.config_path);
+                if let Err(e) = std::fs::write(&config_path, json) {
+                    warn!("Failed to persist config to {:?}: {e}", config_path);
                 }
             }
             Err(e) => warn!("Failed to serialize config: {e}"),
         }
     }
 
-    fn sync_tray_visibility(&self, visibility: Visibility) {
-        if let Ok(guard) = self.tray_vis_everyone.lock() {
-            if let Some(item) = guard.as_ref() {
+    fn persist_config_in_background(&self, cfg: RqShareConfig) {
+        let path = self.config_path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            Self::persist_config_blocking(path, cfg);
+        });
+    }
+
+    /// Update system tray checkmarks without holding any lock and always on the OS main thread.
+    ///
+    /// Using `OnceLock` + `AppHandle::run_on_main_thread` prevents the Windows AB-BA deadlock
+    /// where a Tokio task holds a tray mutex while `CheckMenuItem::set_checked` synchronously
+    /// waits for the main thread, while the main thread is waiting on the same mutex.
+    fn sync_tray_visibility(&self, app: &AppHandle, visibility: Visibility) {
+        let everyone = self.tray_vis_everyone.get().cloned();
+        let hidden = self.tray_vis_hidden.get().cloned();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(item) = everyone {
                 let _ = item.set_checked(visibility == Visibility::Everyone);
             }
-        }
-        if let Ok(guard) = self.tray_vis_hidden.lock() {
-            if let Some(item) = guard.as_ref() {
+            if let Some(item) = hidden {
                 let _ = item.set_checked(visibility == Visibility::Hidden);
             }
-        }
+        });
     }
 }
 
@@ -99,13 +173,14 @@ async fn start_discovery(state: State<'_, Arc<AppState>>) -> Result<u16, String>
 }
 
 #[tauri::command]
-fn stop_discovery(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    state.engine.stop();
+async fn stop_discovery(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.engine.stop_async().await;
     Ok(())
 }
 
 #[tauri::command]
-fn set_visibility(
+async fn set_visibility(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     visibility: Visibility,
 ) -> Result<EngineStatus, String> {
@@ -114,27 +189,29 @@ fn set_visibility(
         .set_visibility(visibility)
         .map_err(|e| e.to_string())?;
     let cfg = state.engine.config();
-    state.persist_config(&cfg);
-    state.sync_tray_visibility(visibility);
+    state.persist_config_in_background(cfg);
+    state.sync_tray_visibility(&app, visibility);
     Ok(state.engine.status())
 }
 
 #[tauri::command]
-fn save_config(
+async fn save_config(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     config: RqShareConfig,
 ) -> Result<EngineStatus, String> {
+    let visibility = config.visibility;
     state
         .engine
         .update_config(config.clone())
         .map_err(|e| e.to_string())?;
-    state.persist_config(&config);
-    state.sync_tray_visibility(config.visibility);
+    state.persist_config_in_background(config);
+    state.sync_tray_visibility(&app, visibility);
     Ok(state.engine.status())
 }
 
 #[tauri::command]
-fn set_device_trusted(
+async fn set_device_trusted(
     state: State<'_, Arc<AppState>>,
     device_name: String,
     trusted: bool,
@@ -144,7 +221,7 @@ fn set_device_trusted(
         .set_device_trusted(device_name, trusted)
         .map_err(|e| e.to_string())?;
     let cfg = state.engine.config();
-    state.persist_config(&cfg);
+    state.persist_config_in_background(cfg);
     Ok(state.engine.status())
 }
 
@@ -214,6 +291,8 @@ fn open_download_dir(state: State<'_, Arc<AppState>>) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(TeeLogMakeWriter)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -223,11 +302,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            let config_path = app
+            let config_dir = app
                 .path()
                 .app_config_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("config.json");
+                .unwrap_or_else(|_| PathBuf::from("."));
+            attach_diagnostic_log_file(&config_dir.join("rqshare.log"));
+
+            let config_path = config_dir.join("config.json");
             let initial_cfg = load_config(&config_path);
             let auto_start = initial_cfg.auto_start_discovery;
             let initial_vis = initial_cfg.visibility;
@@ -236,8 +317,8 @@ pub fn run() {
             let state = Arc::new(AppState {
                 engine: Arc::clone(&engine),
                 config_path,
-                tray_vis_everyone: Mutex::new(None),
-                tray_vis_hidden: Mutex::new(None),
+                tray_vis_everyone: OnceLock::new(),
+                tray_vis_hidden: OnceLock::new(),
             });
 
             // Build native system tray menu (Windows Notification Area & macOS Menu Bar)
@@ -262,8 +343,8 @@ pub fn run() {
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "結束 RQShare", true, None::<&str>)?;
 
-            *state.tray_vis_everyone.lock().unwrap() = Some(vis_everyone.clone());
-            *state.tray_vis_hidden.lock().unwrap() = Some(vis_hidden.clone());
+            let _ = state.tray_vis_everyone.set(vis_everyone.clone());
+            let _ = state.tray_vis_hidden.set(vis_hidden.clone());
 
             let tray_menu = Menu::with_items(
                 app,
@@ -285,17 +366,21 @@ pub fn run() {
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => show_main_window(app),
                     "vis_everyone" => {
-                        if state_for_menu.engine.set_visibility(Visibility::Everyone).is_ok() {
+                        if let Err(e) = state_for_menu.engine.set_visibility(Visibility::Everyone) {
+                            warn!("Failed to set visibility to Everyone from tray: {e}");
+                        } else {
                             let cfg = state_for_menu.engine.config();
-                            state_for_menu.persist_config(&cfg);
-                            state_for_menu.sync_tray_visibility(Visibility::Everyone);
+                            state_for_menu.persist_config_in_background(cfg);
+                            state_for_menu.sync_tray_visibility(app, Visibility::Everyone);
                         }
                     }
                     "vis_hidden" => {
-                        if state_for_menu.engine.set_visibility(Visibility::Hidden).is_ok() {
+                        if let Err(e) = state_for_menu.engine.set_visibility(Visibility::Hidden) {
+                            warn!("Failed to set visibility to Hidden from tray: {e}");
+                        } else {
                             let cfg = state_for_menu.engine.config();
-                            state_for_menu.persist_config(&cfg);
-                            state_for_menu.sync_tray_visibility(Visibility::Hidden);
+                            state_for_menu.persist_config_in_background(cfg);
+                            state_for_menu.sync_tray_visibility(app, Visibility::Hidden);
                         }
                     }
                     "quit" => {
@@ -355,7 +440,7 @@ pub fn run() {
                             }
                         }
                         RqShareEvent::VisibilityChanged { visibility } => {
-                            state_for_events.sync_tray_visibility(*visibility);
+                            state_for_events.sync_tray_visibility(&app_handle, *visibility);
                         }
                         _ => {}
                     }

@@ -27,3 +27,6 @@ rustc-ice-*.txt
 node_modules/
 dist/
 src-tauri/gen/schemas/
+
+# Local & downloaded build artifacts
+artifacts/

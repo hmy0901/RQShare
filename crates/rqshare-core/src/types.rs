@@ -180,11 +180,27 @@ impl Default for RqShareConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RqShareEvent {
-    PeerDiscovered { peer: PeerDevice },
-    PeerLost { endpoint_id: String },
-    IncomingRequest { request: IncomingTransferRequest },
-    TransferProgress { progress: TransferProgress },
-    VisibilityChanged { visibility: Visibility },
-    DiscoveryStateChanged { running: bool, listen_port: u16, endpoint_id: String },
-    Error { message: String },
+    PeerDiscovered {
+        peer: PeerDevice,
+    },
+    PeerLost {
+        endpoint_id: String,
+    },
+    IncomingRequest {
+        request: IncomingTransferRequest,
+    },
+    TransferProgress {
+        progress: TransferProgress,
+    },
+    VisibilityChanged {
+        visibility: Visibility,
+    },
+    DiscoveryStateChanged {
+        running: bool,
+        listen_port: u16,
+        endpoint_id: String,
+    },
+    Error {
+        message: String,
+    },
 }

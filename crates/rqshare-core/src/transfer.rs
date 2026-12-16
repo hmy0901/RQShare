@@ -58,9 +58,7 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Callback / channel interface used by the receiver to request user approval.
 pub struct ConsentBroker {
-    pub on_request: Box<
-        dyn FnOnce(IncomingTransferRequest, oneshot::Sender<bool>) + Send,
-    >,
+    pub on_request: Box<dyn FnOnce(IncomingTransferRequest, oneshot::Sender<bool>) + Send>,
 }
 
 /// Callbacks for emitting live progress updates.
@@ -333,20 +331,31 @@ async fn recv_sharing_frame(
         if v1.r#type != Some(v1_frame::FrameType::PayloadTransfer as i32) {
             continue;
         }
-        let Some(pt) = v1.payload_transfer else { continue };
+        let Some(pt) = v1.payload_transfer else {
+            continue;
+        };
         if pt.packet_type == Some(payload_transfer_frame::PacketType::Control as i32) {
             if let Some(ctrl) = pt.control_message {
-                if ctrl.event == Some(payload_transfer_frame::control_message::EventType::PayloadCanceled as i32) {
+                if ctrl.event
+                    == Some(
+                        payload_transfer_frame::control_message::EventType::PayloadCanceled as i32,
+                    )
+                {
                     return Err(RqShareError::Canceled);
                 }
-                if ctrl.event == Some(payload_transfer_frame::control_message::EventType::PayloadError as i32) {
+                if ctrl.event
+                    == Some(payload_transfer_frame::control_message::EventType::PayloadError as i32)
+                {
                     return Err(RqShareError::Protocol("Peer reported payload error".into()));
                 }
             }
             continue;
         }
-        let Some(header) = pt.payload_header else { continue };
-        if header.r#type != Some(payload_transfer_frame::payload_header::PayloadType::Bytes as i32) {
+        let Some(header) = pt.payload_header else {
+            continue;
+        };
+        if header.r#type != Some(payload_transfer_frame::payload_header::PayloadType::Bytes as i32)
+        {
             continue;
         }
         let pid = header.id.unwrap_or(0);
@@ -413,10 +422,7 @@ fn unique_destination_path(download_dir: &Path, filename: &str) -> PathBuf {
     }
 
     let path = Path::new(&safe_name);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|s| s.to_str());
 
     for idx in 1..10_000u32 {
@@ -527,7 +533,8 @@ pub async fn handle_incoming_connection(
     let client_init_raw = tokio::time::timeout(HANDSHAKE_TIMEOUT, framed.read_frame())
         .await
         .map_err(|_| RqShareError::Timeout)??;
-    let (ukey_state, server_init_raw) = Ukey2ServerHandshake::process_client_init(&client_init_raw)?;
+    let (ukey_state, server_init_raw) =
+        Ukey2ServerHandshake::process_client_init(&client_init_raw)?;
     framed.write_frame(&server_init_raw).await?;
 
     let client_finished_raw = tokio::time::timeout(HANDSHAKE_TIMEOUT, framed.read_frame())
@@ -620,12 +627,11 @@ pub async fn handle_incoming_connection(
         })
         .collect();
 
-    let total_bytes: u64 = files.iter().map(|f| f.size).sum::<u64>()
-        + texts.iter().map(|t| t.size).sum::<u64>();
+    let total_bytes: u64 =
+        files.iter().map(|f| f.size).sum::<u64>() + texts.iter().map(|t| t.size).sum::<u64>();
     let total_items = files.len() + texts.len();
 
-    let auto_accepted =
-        config.auto_accept_trusted && config.trusted_devices.contains(&peer_name);
+    let auto_accepted = config.auto_accept_trusted && config.trusted_devices.contains(&peer_name);
 
     let request = IncomingTransferRequest {
         transfer_id: transfer_id.clone(),
@@ -714,7 +720,8 @@ pub async fn handle_incoming_connection(
             }),
             ..Default::default()
         });
-        let _ = send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), reject).await;
+        let _ =
+            send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), reject).await;
         progress.state = TransferState::Rejected;
         progress_sink(progress.clone());
         return Err(RqShareError::Rejected);
@@ -735,14 +742,10 @@ pub async fn handle_incoming_connection(
     progress.state = TransferState::Transferring;
     progress_sink(progress.clone());
 
-    let mut file_map: HashMap<i64, TransferFileInfo> = files
-        .into_iter()
-        .map(|f| (f.payload_id, f))
-        .collect();
-    let mut text_map: HashMap<i64, TransferTextInfo> = texts
-        .into_iter()
-        .map(|t| (t.payload_id, t))
-        .collect();
+    let mut file_map: HashMap<i64, TransferFileInfo> =
+        files.into_iter().map(|f| (f.payload_id, f)).collect();
+    let mut text_map: HashMap<i64, TransferTextInfo> =
+        texts.into_iter().map(|t| (t.payload_id, t)).collect();
 
     let mut temp_guard = TempFileGuard::new();
     let transfer_start = Instant::now();
@@ -767,7 +770,9 @@ pub async fn handle_incoming_connection(
                 r#type: Some(sharing_v1::FrameType::Cancel as i32),
                 ..Default::default()
             });
-            let _ = send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), cancel).await;
+            let _ =
+                send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), cancel)
+                    .await;
             drop(active_file);
             progress.state = TransferState::Canceled;
             progress_sink(progress.clone());
@@ -779,10 +784,16 @@ pub async fn handle_incoming_connection(
         if v1.r#type != Some(v1_frame::FrameType::PayloadTransfer as i32) {
             continue;
         }
-        let Some(pt) = v1.payload_transfer else { continue };
+        let Some(pt) = v1.payload_transfer else {
+            continue;
+        };
         if pt.packet_type == Some(payload_transfer_frame::PacketType::Control as i32) {
             if let Some(ctrl) = pt.control_message {
-                if ctrl.event == Some(payload_transfer_frame::control_message::EventType::PayloadCanceled as i32) {
+                if ctrl.event
+                    == Some(
+                        payload_transfer_frame::control_message::EventType::PayloadCanceled as i32,
+                    )
+                {
                     drop(active_file);
                     progress.state = TransferState::Canceled;
                     progress_sink(progress.clone());
@@ -792,12 +803,15 @@ pub async fn handle_incoming_connection(
             continue;
         }
 
-        let Some(header) = pt.payload_header else { continue };
+        let Some(header) = pt.payload_header else {
+            continue;
+        };
         let pid = header.id.unwrap_or(0);
-        let Some(chunk) = pt.payload_chunk else { continue };
+        let Some(chunk) = pt.payload_chunk else {
+            continue;
+        };
         let flags = chunk.flags.unwrap_or(0);
-        let is_last =
-            (flags & payload_transfer_frame::payload_chunk::Flags::LastChunk as i32) != 0;
+        let is_last = (flags & payload_transfer_frame::payload_chunk::Flags::LastChunk as i32) != 0;
         let body = chunk.body.unwrap_or_default();
         let body_len = body.len() as u64;
 
@@ -810,9 +824,11 @@ pub async fn handle_incoming_connection(
             if need_new {
                 let finfo = &file_map[&pid];
                 let final_path = unique_destination_path(&config.download_dir, &finfo.name);
-                let temp_path = config
-                    .download_dir
-                    .join(format!(".{}.{}.rqpart", finfo.name, &transfer_id[..8]));
+                let temp_path = config.download_dir.join(format!(
+                    ".{}.{}.rqpart",
+                    finfo.name,
+                    &transfer_id[..8]
+                ));
                 temp_guard.track(temp_path.clone());
 
                 let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPELINE_DEPTH);
@@ -842,9 +858,9 @@ pub async fn handle_incoming_connection(
             if !body.is_empty() {
                 if let Some(af) = active_file.as_mut() {
                     if let Some(tx) = af.tx.as_ref() {
-                        tx.send(body)
-                            .await
-                            .map_err(|_| RqShareError::Protocol("Disk writer pipeline closed".into()))?;
+                        tx.send(body).await.map_err(|_| {
+                            RqShareError::Protocol("Disk writer pipeline closed".into())
+                        })?;
                     }
                 }
                 bytes_received += body_len;
@@ -853,9 +869,9 @@ pub async fn handle_incoming_connection(
             if is_last {
                 if let Some(mut af) = active_file.take() {
                     drop(af.tx.take());
-                    af.handle
-                        .await
-                        .map_err(|e| RqShareError::Protocol(format!("Writer task join failed: {e}")))??;
+                    af.handle.await.map_err(|e| {
+                        RqShareError::Protocol(format!("Writer task join failed: {e}"))
+                    })??;
                     fs::rename(&af.temp_path, &af.final_path).await?;
                     temp_guard.untrack(&af.temp_path);
                     progress.saved_paths.push(af.final_path);
@@ -935,7 +951,9 @@ pub async fn send_items_to_addr(
     progress_sink: ProgressSink,
 ) -> Result<TransferProgress> {
     if items.is_empty() {
-        return Err(RqShareError::InvalidInput("No files or text items provided".into()));
+        return Err(RqShareError::InvalidInput(
+            "No files or text items provided".into(),
+        ));
     }
 
     let transfer_id = Uuid::new_v4().to_string();
@@ -1182,7 +1200,9 @@ pub async fn send_items_to_addr(
                 r#type: Some(sharing_v1::FrameType::Cancel as i32),
                 ..Default::default()
             });
-            let _ = send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), cancel).await;
+            let _ =
+                send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), cancel)
+                    .await;
             progress.state = TransferState::Canceled;
             progress_sink(progress.clone());
             return Err(RqShareError::Canceled);
@@ -1248,7 +1268,13 @@ pub async fn send_items_to_addr(
                     r#type: Some(sharing_v1::FrameType::Cancel as i32),
                     ..Default::default()
                 });
-                let _ = send_sharing_bytes_payload(&mut framed, &mut channel, next_payload_id(), cancel).await;
+                let _ = send_sharing_bytes_payload(
+                    &mut framed,
+                    &mut channel,
+                    next_payload_id(),
+                    cancel,
+                )
+                .await;
                 progress.state = TransferState::Canceled;
                 progress_sink(progress.clone());
                 return Err(RqShareError::Canceled);

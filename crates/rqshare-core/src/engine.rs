@@ -1,16 +1,17 @@
 //! High-level `RqShareEngine` orchestrating TCP listener, mDNS discovery,
 //! incoming transfer consent management, outgoing transfers, and live event streaming.
 
-use crate::discovery::{generate_endpoint_id, DiscoveryEvent, DiscoveryService};
+use crate::discovery::{
+    generate_endpoint_id, AdvertisementState, DiscoveryEvent, DiscoveryService, InterfaceSelection,
+    QUICK_SHARE_SERVICE_TYPE,
+};
 use crate::error::{Result, RqShareError};
 use crate::framing::bind_tuned_listener;
 use crate::transfer::{
     handle_incoming_connection, send_items_to_addr, send_items_to_peer, ConsentBroker,
     OutgoingItem, ProgressSink,
 };
-use crate::types::{
-    PeerDevice, RqShareConfig, RqShareEvent, TransferProgress, Visibility,
-};
+use crate::types::{PeerDevice, RqShareConfig, RqShareEvent, TransferProgress, Visibility};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ pub struct RqShareEngine {
     endpoint_id: String,
     config: Arc<RwLock<RqShareConfig>>,
     events_tx: broadcast::Sender<RqShareEvent>,
-    discovery: Arc<Mutex<Option<DiscoveryService>>>,
+    discovery: Arc<Mutex<Option<Arc<DiscoveryService>>>>,
     listen_port: Arc<RwLock<u16>>,
     running: Arc<AtomicBool>,
     listener_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -80,12 +81,25 @@ impl RqShareEngine {
         }
     }
 
+    fn current_discovery(&self) -> Option<Arc<DiscoveryService>> {
+        self.discovery.lock().ok().and_then(|g| g.clone())
+    }
+
     pub fn peers(&self) -> Vec<PeerDevice> {
-        self.discovery
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|d| d.peers()))
+        self.current_discovery()
+            .map(|d| d.peers())
             .unwrap_or_default()
+    }
+
+    pub fn advertisement_state(&self) -> AdvertisementState {
+        self.current_discovery()
+            .map(|d| d.advertisement_state())
+            .unwrap_or(AdvertisementState::Stopped)
+    }
+
+    pub fn interface_selection(&self) -> Option<InterfaceSelection> {
+        self.current_discovery()
+            .and_then(|d| d.interface_selection())
     }
 
     /// Start the TCP listener and mDNS discovery (advertising + browsing).
@@ -101,8 +115,8 @@ impl RqShareEngine {
         *self.listen_port.write().unwrap() = actual_port;
         self.running.store(true, Ordering::Relaxed);
 
-        // Start mDNS discovery service
-        let disc = DiscoveryService::new(self.endpoint_id.clone())?;
+        // Start mDNS discovery service (interface filtering + async background control loop)
+        let disc = Arc::new(DiscoveryService::new(self.endpoint_id.clone())?);
         disc.start_browsing()?;
         disc.advertise(
             &cfg.device_name,
@@ -111,9 +125,23 @@ impl RqShareEngine {
             actual_port,
         )?;
         let mut disc_rx = disc.subscribe();
-        *self.discovery.lock().unwrap() = Some(disc);
+        let selected_ips = disc
+            .interface_selection()
+            .map(|s| s.selected_ips)
+            .unwrap_or_default();
+        *self.discovery.lock().unwrap() = Some(Arc::clone(&disc));
 
-        // Forward mDNS peer events to engine broadcast channel
+        info!(
+            endpoint_id = %self.endpoint_id,
+            device_name = %cfg.device_name,
+            visibility = ?cfg.visibility,
+            tcp_bind = %SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), actual_port),
+            service_type = QUICK_SHARE_SERVICE_TYPE,
+            mdns_ips = ?selected_ips,
+            "RQShare engine started"
+        );
+
+        // Forward mDNS peer & error events to engine broadcast channel
         let events_tx_disc = self.events_tx.clone();
         let fwd_handle = tokio::spawn(async move {
             while let Ok(ev) = disc_rx.recv().await {
@@ -123,6 +151,9 @@ impl RqShareEngine {
                     }
                     DiscoveryEvent::PeerLost { endpoint_id } => {
                         let _ = events_tx_disc.send(RqShareEvent::PeerLost { endpoint_id });
+                    }
+                    DiscoveryEvent::Error { message } => {
+                        let _ = events_tx_disc.send(RqShareEvent::Error { message });
                     }
                 }
             }
@@ -190,17 +221,15 @@ impl RqShareEngine {
                             .await
                             {
                                 warn!("Incoming connection ended with: {err}");
-                                if !matches!(
-                                    err,
-                                    RqShareError::Rejected | RqShareError::Canceled
-                                ) {
+                                if !matches!(err, RqShareError::Rejected | RqShareError::Canceled) {
                                     let _ = events_tx_conn.send(RqShareEvent::Error {
                                         message: err.to_string(),
                                     });
                                 }
                             }
 
-                            if let Some(tid) = transfer_id_slot.lock().ok().and_then(|mut s| s.take())
+                            if let Some(tid) =
+                                transfer_id_slot.lock().ok().and_then(|mut s| s.take())
                             {
                                 if let Ok(mut c) = cancels.lock() {
                                     c.remove(&tid);
@@ -228,7 +257,7 @@ impl RqShareEngine {
         Ok(actual_port)
     }
 
-    /// Stop the TCP listener and mDNS discovery cleanly.
+    /// Stop the TCP listener and signal mDNS discovery shutdown without blocking the caller.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
         if let Some(h) = self.listener_task.lock().unwrap().take() {
@@ -237,7 +266,8 @@ impl RqShareEngine {
         if let Some(h) = self.discovery_forward_task.lock().unwrap().take() {
             h.abort();
         }
-        if let Some(disc) = self.discovery.lock().unwrap().take() {
+        let disc = self.discovery.lock().unwrap().take();
+        if let Some(disc) = disc {
             disc.shutdown();
         }
         *self.listen_port.write().unwrap() = 0;
@@ -248,22 +278,44 @@ impl RqShareEngine {
         });
     }
 
-    /// Update configuration and live-refresh mDNS advertisement if running.
+    /// Gracefully stop the TCP listener and await bounded mDNS unregistration/shutdown.
+    pub async fn stop_async(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(h) = self.listener_task.lock().unwrap().take() {
+            h.abort();
+        }
+        if let Some(h) = self.discovery_forward_task.lock().unwrap().take() {
+            h.abort();
+        }
+        let disc = self.discovery.lock().unwrap().take();
+        if let Some(disc) = disc {
+            disc.shutdown_async().await;
+        }
+        *self.listen_port.write().unwrap() = 0;
+        let _ = self.events_tx.send(RqShareEvent::DiscoveryStateChanged {
+            running: false,
+            listen_port: 0,
+            endpoint_id: self.endpoint_id.clone(),
+        });
+    }
+
+    /// Update configuration and enqueue a live mDNS advertisement refresh without blocking.
+    ///
+    /// Never holds the `discovery` mutex while interacting with mDNS; the actual unregister/register
+    /// work runs asynchronously in `DiscoveryService`'s `tokio::sync::mpsc` control task.
     pub fn update_config(&self, new_config: RqShareConfig) -> Result<()> {
         let prev_vis = self.config.read().unwrap().visibility;
         *self.config.write().unwrap() = new_config.clone();
 
         if self.running.load(Ordering::Relaxed) {
             let port = *self.listen_port.read().unwrap();
-            if let Ok(guard) = self.discovery.lock() {
-                if let Some(disc) = guard.as_ref() {
-                    disc.advertise(
-                        &new_config.device_name,
-                        new_config.device_type,
-                        new_config.visibility,
-                        port,
-                    )?;
-                }
+            if let Some(disc) = self.current_discovery() {
+                disc.advertise(
+                    &new_config.device_name,
+                    new_config.device_type,
+                    new_config.visibility,
+                    port,
+                )?;
             }
         }
 
@@ -275,7 +327,7 @@ impl RqShareEngine {
         Ok(())
     }
 
-    /// Toggle or set device visibility (`Everyone` vs `Hidden`).
+    /// Toggle or set device visibility (`Everyone` vs `Hidden`). Returns immediately.
     pub fn set_visibility(&self, visibility: Visibility) -> Result<()> {
         let mut cfg = self.config();
         cfg.visibility = visibility;

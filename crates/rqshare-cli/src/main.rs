@@ -9,7 +9,11 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "rqshare-cli", version, about = "RQShare Quick Share protocol CLI")]
+#[command(
+    name = "rqshare-cli",
+    version,
+    about = "RQShare Quick Share protocol CLI"
+)]
 struct Cli {
     /// Display name advertised on the local network
     #[arg(long)]
@@ -90,7 +94,10 @@ async fn main() -> Result<()> {
                 engine.endpoint_id(),
                 engine.config().device_name
             );
-            println!("Saving received files to: {}", engine.config().download_dir.display());
+            println!(
+                "Saving received files to: {}",
+                engine.config().download_dir.display()
+            );
             println!("Press Ctrl+C to stop.");
 
             loop {
@@ -211,12 +218,16 @@ async fn main() -> Result<()> {
                             }
                             TransferState::Transferring => {
                                 let pct = if progress.total_bytes > 0 {
-                                    (progress.bytes_transferred as f64 / progress.total_bytes as f64)
+                                    (progress.bytes_transferred as f64
+                                        / progress.total_bytes as f64)
                                         * 100.0
                                 } else {
                                     100.0
                                 };
-                                print!("\r[SENDING] {:.1}% | {:.2} MB/s   ", pct, progress.speed_mbps);
+                                print!(
+                                    "\r[SENDING] {:.1}% | {:.2} MB/s   ",
+                                    pct, progress.speed_mbps
+                                );
                             }
                             TransferState::Completed => {
                                 println!(

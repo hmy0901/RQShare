@@ -382,7 +382,9 @@ impl Ukey2ServerHandshake {
             )));
         }
         if client_init.random.as_deref().map_or(0, |r| r.len()) != 32 {
-            return Err(RqShareError::Handshake("Invalid client random length".into()));
+            return Err(RqShareError::Handshake(
+                "Invalid client random length".into(),
+            ));
         }
         if client_init.next_protocol.as_deref() != Some(NEXT_PROTOCOL_AES_256_CBC_HMAC_SHA256) {
             return Err(RqShareError::Handshake(format!(
@@ -547,8 +549,9 @@ impl SecureChannelHalf {
         let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.sig_key)
             .map_err(|_| RqShareError::Crypto("HMAC key init failed".into()))?;
         mac.update(&sm.header_and_body);
-        mac.verify_slice(&sm.signature)
-            .map_err(|_| RqShareError::Crypto("HMAC-SHA256 signature verification failed".into()))?;
+        mac.verify_slice(&sm.signature).map_err(|_| {
+            RqShareError::Crypto("HMAC-SHA256 signature verification failed".into())
+        })?;
 
         let hab = HeaderAndBody::decode(sm.header_and_body.as_slice())?;
         if hab.header.signature_scheme != SigScheme::HmacSha256 as i32

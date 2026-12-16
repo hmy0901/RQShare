@@ -177,8 +177,12 @@ impl FramedTcpStream {
 
     pub fn into_split(self) -> (FramedReader, FramedWriter) {
         (
-            FramedReader { reader: self.reader },
-            FramedWriter { writer: self.writer },
+            FramedReader {
+                reader: self.reader,
+            },
+            FramedWriter {
+                writer: self.writer,
+            },
         )
     }
 }

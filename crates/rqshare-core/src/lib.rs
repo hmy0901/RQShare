@@ -9,6 +9,7 @@ pub mod proto;
 pub mod transfer;
 pub mod types;
 
+pub use discovery::{AdvertisementState, InterfaceDecision, InterfaceSelection};
 pub use engine::{EngineStatus, RqShareEngine};
 pub use error::{Result, RqShareError};
 pub use transfer::OutgoingItem;
@@ -31,7 +32,9 @@ mod tests {
         offline_frame, payload_transfer_frame, v1_frame, ConnectionRequestFrame, OfflineFrame,
         PayloadTransferFrame, V1Frame,
     };
-    use crate::transfer::{handle_incoming_connection, sanitize_filename, send_items_to_addr, ConsentBroker};
+    use crate::transfer::{
+        handle_incoming_connection, sanitize_filename, send_items_to_addr, ConsentBroker,
+    };
     use prost::Message;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::AtomicBool;
@@ -114,7 +117,11 @@ mod tests {
         assert_eq!(parsed.service_id_hash, SERVICE_ID_HASH);
 
         // Visible Laptop EndpointInfo
-        let info = EndpointInfo::new("MacBook Pro 繁體測試", DeviceType::Laptop, Visibility::Everyone);
+        let info = EndpointInfo::new(
+            "MacBook Pro 繁體測試",
+            DeviceType::Laptop,
+            Visibility::Everyone,
+        );
         let txt_n = info.to_txt_n_value();
         let decoded = EndpointInfo::from_txt_n_value(&txt_n).expect("decode TXT 'n'");
         assert_eq!(decoded.version, 0);
@@ -132,7 +139,10 @@ mod tests {
         let mut raw_with_tlv = info.to_bytes();
         raw_with_tlv.extend_from_slice(&[0x01, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]);
         let decoded_tlv = EndpointInfo::from_bytes(&raw_with_tlv).unwrap();
-        assert_eq!(decoded_tlv.device_name.as_deref(), Some("MacBook Pro 繁體測試"));
+        assert_eq!(
+            decoded_tlv.device_name.as_deref(),
+            Some("MacBook Pro 繁體測試")
+        );
     }
 
     #[test]
@@ -159,12 +169,18 @@ mod tests {
 
         // Bidirectional encryption & decryption
         let msg_c2s = b"Hello Quick Share from Client -> Server!";
-        let ct1 = client_session.channel.encrypt(msg_c2s).expect("c2s encrypt");
+        let ct1 = client_session
+            .channel
+            .encrypt(msg_c2s)
+            .expect("c2s encrypt");
         let pt1 = server_session.channel.decrypt(&ct1).expect("c2s decrypt");
         assert_eq!(pt1, msg_c2s);
 
         let msg_s2c = b"Hello Quick Share from Server -> Client!";
-        let ct2 = server_session.channel.encrypt(msg_s2c).expect("s2c encrypt");
+        let ct2 = server_session
+            .channel
+            .encrypt(msg_s2c)
+            .expect("s2c encrypt");
         let pt2 = client_session.channel.decrypt(&ct2).expect("s2c decrypt");
         assert_eq!(pt2, msg_s2c);
 
@@ -281,7 +297,8 @@ mod tests {
             "HMAC-SHA256 must be computed directly over header_and_body using client SIG:1 key"
         );
 
-        let hab = HeaderAndBody::decode(sm.header_and_body.as_slice()).expect("decode HeaderAndBody");
+        let hab =
+            HeaderAndBody::decode(sm.header_and_body.as_slice()).expect("decode HeaderAndBody");
         assert_eq!(hab.header.signature_scheme, SigScheme::HmacSha256 as i32);
         assert_eq!(hab.header.encryption_scheme, EncScheme::Aes256Cbc as i32);
         assert_eq!(hab.header.iv.as_deref().map(|v| v.len()), Some(16));
@@ -399,8 +416,12 @@ mod tests {
         assert_eq!(server_progress.received_texts, vec![shared_url]);
 
         // Byte-for-byte integrity verification
-        let recv_file1 = tokio::fs::read(&server_progress.saved_paths[0]).await.unwrap();
-        let recv_file2 = tokio::fs::read(&server_progress.saved_paths[1]).await.unwrap();
+        let recv_file1 = tokio::fs::read(&server_progress.saved_paths[0])
+            .await
+            .unwrap();
+        let recv_file2 = tokio::fs::read(&server_progress.saved_paths[1])
+            .await
+            .unwrap();
         assert_eq!(recv_file1, file1_data);
         assert_eq!(recv_file2, file2_data);
 
@@ -408,7 +429,10 @@ mod tests {
         let mut entries = tokio::fs::read_dir(dst_dir.path()).await.unwrap();
         while let Some(entry) = entries.next_entry().await.unwrap() {
             let name = entry.file_name().to_string_lossy().to_string();
-            assert!(!name.ends_with(".rqpart"), "Leftover temp file found: {name}");
+            assert!(
+                !name.ends_with(".rqpart"),
+                "Leftover temp file found: {name}"
+            );
         }
     }
 
@@ -461,5 +485,136 @@ mod tests {
         let server_res = server_task.await.unwrap();
         assert!(matches!(server_res, Err(RqShareError::Rejected)));
         assert!(!dst_dir.path().join("secret.txt").exists());
+    }
+
+    #[test]
+    fn test_quick_share_mdns_reference_vectors_neardrop_rquickshare() {
+        use crate::discovery::{build_mdns_hostname, sort_peer_addresses};
+        use sha2::{Digest, Sha256};
+
+        // 1. Verify _FC9F5ED42C8A._tcp.local. and SERVICE_ID_HASH match SHA-256("NearbySharing")
+        let digest = Sha256::digest(b"NearbySharing");
+        let hex6 = format!(
+            "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+        );
+        assert_eq!(QUICK_SHARE_SERVICE_TYPE, format!("_{hex6}._tcp.local."));
+        assert_eq!(SERVICE_ID_HASH, [digest[0], digest[1], digest[2]]);
+
+        // 2. Verify 10-byte instance name -> 14-char Base64URL no-pad golden vectors
+        // [0x23, 'A', 'B', '9', 'Z', 0xFC, 0x9F, 0x5E, 0x00, 0x00] => "I0FCOVr8n14AAA"
+        assert_eq!(encode_instance_name("AB9Z").unwrap(), "I0FCOVr8n14AAA");
+        assert_eq!(encode_instance_name("1234").unwrap(), "IzEyMzT8n14AAA");
+        assert_eq!(encode_instance_name("AB9Z").unwrap().len(), 14);
+
+        // Decode with full domain AND with optional '=' padding
+        let parsed = decode_instance_name("I0FCOVr8n14AAA._FC9F5ED42C8A._tcp.local.").unwrap();
+        assert_eq!(parsed.pcp, 0x23);
+        assert_eq!(parsed.endpoint_id, "AB9Z");
+        assert_eq!(parsed.service_id_hash, [0xFC, 0x9F, 0x5E]);
+        let parsed_padded = decode_instance_name("I0FCOVr8n14AAA==").unwrap();
+        assert_eq!(parsed_padded, parsed);
+
+        // 3. Verify TXT 'n' binary layout against Google Nearby advertisement.cc & NearDrop
+        let info = EndpointInfo {
+            version: 0,
+            visibility: Visibility::Everyone,
+            device_type: DeviceType::Laptop,
+            salt: [0x12, 0x34],
+            encrypted_metadata_key: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+            device_name: Some("Pixel".into()),
+        };
+        let bytes = info.to_bytes();
+        // Header: version=0 << 5 | vis=0 << 4 | Laptop(3) << 1 = 0x06
+        assert_eq!(bytes[0], 0x06);
+        assert_eq!(&bytes[1..3], &[0x12, 0x34]);
+        assert_eq!(
+            &bytes[3..17],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        );
+        assert_eq!(bytes[17], 5);
+        assert_eq!(&bytes[18..23], b"Pixel");
+
+        // Verify EndpointInfo::new fills random non-all-zero salt/key (matching NearDrop/rquickshare)
+        let fresh = EndpointInfo::new("Win11-PC", DeviceType::Laptop, Visibility::Everyone);
+        assert!(
+            fresh.encrypted_metadata_key.iter().any(|&b| b != 0),
+            "encrypted_metadata_key should be random bytes like NearDrop/rquickshare"
+        );
+
+        // Verify Android GmsCore v2 advertisement (version=1, vis=0, Phone=1 => 0x22) + TLV
+        let mut gmscore_v2 = vec![0x22];
+        gmscore_v2.extend_from_slice(&[0xAA; 16]);
+        gmscore_v2.push(7);
+        gmscore_v2.extend_from_slice(b"Pixel 9");
+        // Vendor ID TLV (type=2, len=1, val=0) + Capabilities TLV (type=3, len=1, val=1)
+        gmscore_v2.extend_from_slice(&[0x02, 0x01, 0x00, 0x03, 0x01, 0x01]);
+        let decoded_v2 = EndpointInfo::from_bytes(&gmscore_v2).unwrap();
+        assert_eq!(decoded_v2.version, 1);
+        assert_eq!(decoded_v2.visibility, Visibility::Everyone);
+        assert_eq!(decoded_v2.device_type, DeviceType::Phone);
+        assert_eq!(decoded_v2.device_name.as_deref(), Some("Pixel 9"));
+
+        // Verify padded Base64URL TXT 'n' decoding
+        let padded_txt = format!("{}=", info.to_txt_n_value());
+        let decoded_padded = EndpointInfo::from_txt_n_value(&padded_txt).unwrap();
+        assert_eq!(decoded_padded.device_name.as_deref(), Some("Pixel"));
+
+        // Verify unique RFC 1123 mDNS hostname avoids Windows Dnscache collision
+        assert_eq!(build_mdns_hostname("AB9Z"), "rqshare-ab9z.local.");
+
+        // Verify peer address sorting prefers LAN IPv4 over IPv6 and loopback
+        let sorted = sort_peer_addresses([
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "fe80::1".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            "2001:db8::1".parse().unwrap(),
+        ]);
+        assert_eq!(sorted[0], IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
+    }
+
+    #[tokio::test]
+    async fn test_engine_concurrent_visibility_toggles_no_deadlock() {
+        let engine = Arc::new(RqShareEngine::new(RqShareConfig::default()));
+        let start_res = engine.start().await;
+        assert!(start_res.is_ok(), "engine.start() failed: {:?}", start_res);
+
+        // Hammer visibility toggles, status reads, and peer reads concurrently across tasks
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let eng = Arc::clone(&engine);
+            handles.push(tokio::spawn(async move {
+                for step in 0..15 {
+                    let vis = if (worker + step) % 2 == 0 {
+                        Visibility::Everyone
+                    } else {
+                        Visibility::Hidden
+                    };
+                    eng.set_visibility(vis)
+                        .expect("set_visibility non-blocking");
+                    let _ = eng.status();
+                    let _ = eng.peers();
+                    let _ = eng.advertisement_state();
+                }
+            }));
+        }
+
+        let join_all = async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), join_all)
+            .await
+            .expect("concurrent visibility toggles must never deadlock");
+
+        // Final deterministic toggle + clean async shutdown within timeout
+        engine.set_visibility(Visibility::Hidden).unwrap();
+        assert_eq!(engine.config().visibility, Visibility::Hidden);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), engine.stop_async())
+            .await
+            .expect("engine.stop_async() must complete cleanly without hanging");
+        assert!(!engine.status().running);
     }
 }
